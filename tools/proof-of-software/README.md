@@ -164,9 +164,10 @@ with its hashes and scope, and the dependency graph. Same content with another s
 committed tree without `package-lock.json` cannot re-derive anything, and verification says so instead of passing it.
 
 ```
-node test/sbom.test.mjs               # 8/8: two runs differ in bytes, not in content; a component dropped, a version changed, an
-                                      # integrity hash changed -> caught; SBOM not handed / no committed lockfile -> reported, not passed
-node test/sbom-control-negativ.mjs    # on a copy, 3 guards removed -> their own tests turn red
+node test/sbom.test.mjs               # 11/11: two runs differ in bytes, not in content; a component dropped, a version changed, an
+                                      # integrity hash changed -> caught; SBOM not handed / no committed lockfile -> reported, not passed;
+                                      # an edited SBOM that names another lock file (1.5.0) -> caught
+node test/sbom-control-negativ.mjs    # on a copy, 5 guards removed -> their own tests turn red
 ```
 
 ## A Go module's SBOM, from the committed go.sum (1.4.0)
@@ -191,12 +192,65 @@ pack`; for a Go binary the rebuild of the artifacts is reported as not attempted
 SBOM are still judged.
 
 ```
-node test/sbom-go.test.mjs              # 13/13 on real go.mod/go.sum files (ours, and golang/mock v1.6.0 with 23 go.mod-only entries):
+node test/sbom-go.test.mjs              # 14/14 on real go.mod/go.sum files (ours, and golang/mock v1.6.0 with 23 go.mod-only entries):
                                         # deterministic, h1 equal to what Go recorded when it downloaded the module (when the module is
                                         # in the local Go module cache; skipped otherwise), a module dropped, a version, an h1, the root
-                                        # changed -> caught; no committed go.sum -> reported, not passed
-node test/sbom-go-control-negativ.mjs   # on a copy, 7 guards removed -> their own tests turn red
+                                        # changed -> caught; no committed go.sum -> reported, not passed; an edited SBOM with the
+                                        # property removed -> not judged, and the reason names go.sum (1.5.0)
+node test/sbom-go-control-negativ.mjs   # on a copy, 8 guards removed -> their own tests turn red
 ```
 
-Java (Maven, Gradle) and .NET lockfiles: not done; the machine these were built and measured on has neither toolchain to produce
-real lockfiles to test against, and a parser tested only on files written by hand would test its own assumptions.
+## .NET and Gradle SBOMs, from the committed lock files (1.5.0)
+
+```
+node pos.mjs sbom-nuget  --source-path ./src/MyApp --version 1.4.2 --out sbom.cdx.json   # packages.lock.json + the ONE project file next to it
+node pos.mjs sbom-gradle --source-path ./myapp     --version 1.4.2 --out sbom.cdx.json   # gradle/verification-metadata.xml (+ gradle.lockfile)
+```
+
+Both read only the committed tree (`<commit>:<path>`), with no toolchain and no network, and the same files always give the same
+bytes. `verify --rebuild-from` re-derives the SBOM the same way and compares what the two say.
+
+**.NET.** From `packages.lock.json` (written by NuGet with `RestorePackagesWithLockFile`): every package of every target framework
+(and framework/RID section) with its RESOLVED version and a `pkg:nuget` purl, project references as components `project:<name>`, and
+the dependency graph as the lock file records it. NuGet's `contentHash` is kept as the property `aere:nuget-content-hash`, not as a
+SHA-512 of the package: NuGet computes it over the package without its repository signature, so it is not the hash of the `.nupkg`
+file you download (measured on signed packages). The root is named by the project file, so the directory must hold exactly one.
+
+**Gradle.** From `gradle/verification-metadata.xml` (Gradle's dependency verification, written with `--write-verification-metadata`)
+and, when committed, `gradle.lockfile` (`--write-locks`). Every component with a `pkg:maven` purl; the main artifact's checksums
+(`<name>-<version>.jar`/`.aar`) are the file's own, so they are CycloneDX hashes; every artifact (POMs, Gradle module files) is kept
+in `aere:gradle-artifact` with its checksums, `also-trust` values and PGP keys; the configurations each coordinate is locked in are in
+`aere:gradle-configurations`; the number of `trusted-artifacts` rules (which switch verification off for what they match) and the
+`verify-metadata`/`verify-signatures` settings are in the metadata. What it does NOT say: neither file records the dependency graph,
+so `dependencies` is empty and the metadata says so; the verification metadata lists everything the build resolved (parent POMs,
+plugins too). A coordinate locked in `gradle.lockfile` with no checksum in the verification metadata is listed and counted
+(`aere:gradle-no-checksum`), not hidden. The reader accepts only the XML Gradle writes: a DOCTYPE, CDATA, an unclosed tag or comment,
+crossed tags or an unquoted attribute are refused with the reason, not guessed.
+
+In both cases the SBOM says what the committed lock files pin or resolve, not what was compiled: the build uses them only in locked
+mode (`dotnet restore --locked-mode`, Gradle's strict dependency verification and locking).
+
+**The committed tree decides what an SBOM is judged against (1.5.0).** Until 1.4.0 the attested SBOM chose its own judge through its
+`aere:derived-from` property: an npm SBOM edited by hand that said `derived-from: go.sum` came out not judged ("the tree has no
+go.mod"), and a Go SBOM edited by hand with the property removed was judged as npm and came out not judged too, both with the verdict
+VALID. Now the property is a claim about the tree: a named file the committed tree does not have fails the check; an SBOM that names
+no file (npm sbom and other tools do not), or one the verifier does not know, is judged against `package-lock.json`; and when the tree
+has no `package-lock.json` but has `go.sum`, `packages.lock.json` or Gradle's verification metadata, it stays not judged and the reason
+names the file and the command whose SBOM would be judged. What remains: whoever attests can always hand an SBOM made by another tool,
+which this verifier cannot judge; the verdict line counts it among the not judged.
+
+The files these read belong to the tree being attested, that is to whoever attests, and the verifier reads them: every reader here
+costs linear time (measured on forms made for the purpose: a 80 KB tag, 80,000 blank lines, 8,000 unclosed tags, under a millisecond
+to a few tens of milliseconds each).
+
+```
+node test/sbom-nuget-gradle.test.mjs              # 27/27 on real lock files written by the tools themselves (test/fixturi-nuget:
+                                                  # .NET SDK 10.0.302, restored offline from the local package cache; test/fixturi-gradle:
+                                                  # Gradle 8.14.3 --offline), contentHash equal to what NuGet recorded at restore (90/90),
+                                                  # SHA-256 equal to the jars in Gradle's cache (when present; skipped otherwise); a package
+                                                  # dropped, a version, a hash, an edge, a configuration changed -> caught; broken inputs refused
+node test/sbom-nuget-gradle-control-negativ.mjs   # on a copy, 20 guards removed -> their own tests turn red
+```
+
+Maven (`pom.xml` without a lock file) is not done: Maven has no lock file of its own, and an SBOM derived from `pom.xml` ranges would
+say what was asked for, not what was resolved.

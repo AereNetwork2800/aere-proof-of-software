@@ -70,6 +70,29 @@ async function editat(nume, schimba) {
 await test('CONTROL: o componenta scoasa din SBOM de mana, re-atestat -> prins la reconstructie', () => editat('scoasa', (b) => { b.components = b.components.filter((c) => !/dep-c/.test(c.name)); b.dependencies = (b.dependencies || []).map((d) => ({ ...d, dependsOn: (d.dependsOn || []).filter((x) => !/dep-c/.test(x)) })).filter((d) => !/dep-c/.test(d.ref)); }));
 await test('CONTROL: o versiune schimbata in SBOM (si purl-ul ei) -> prins', () => editat('versiune', (b) => { const c = b.components.find((x) => x.name === 'dep-b'); c.version = '2.0.1'; c.purl = c.purl.replace('2.0.0', '2.0.1'); }));
 await test('CONTROL: un hash de integritate schimbat in SBOM -> prins', () => editat('hash', (b) => { const c = b.components.find((x) => (x.hashes || []).length); c.hashes[0].content = 'ab'.repeat(64); }));
+// B-21 (2026-09-30): pana la 1.4.0 felul SBOM-ului il alegea chiar SBOM-ul atestat; un SBOM npm editat care spunea ca e derivat din
+// go.sum (sau, in 1.5.0 inainte de reparatie, din packages.lock.json) iesea NEJUDECAT, cu verdictul VALID
+async function deAltFel(din) {
+  const bom = JSON.parse(JSON.stringify(r1.bom));
+  bom.components = bom.components.filter((c) => !/dep-c/.test(c.name));
+  bom.metadata.properties = [...(bom.metadata.properties || []), { name: 'aere:derived-from', value: din }];
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'aere-pos-sbom-e-')); const f = path.join(d, 'proba-sbom.sbom.cdx.json'); fs.writeFileSync(f, JSON.stringify(bom, null, 2));
+  const a = await attest({ artifacts: [TGZ], sbom: f, name: 'proba-sbom', version: '0.1.0', sourcePath: 'pkg', build: 'npm-pack', cwd: G });
+  const r = await verify(a, [TGZ, f], { rebuildFrom: C }); fs.rmSync(d, { recursive: true, force: true });
+  const rand = check(r, /file the attested SBOM says it was derived from is in the committed tree/);
+  cere(!r.valid && rand && rand.pass === false && /package-lock\.json/.test(rand.detail), `${din}: trebuia FALS (fisierul numit nu e in arbore), nu nejudecat; ${JSON.stringify(r.checks.filter((c) => c.pass !== true))}`);
+}
+await test('CONTROL B-21: un SBOM npm editat care spune ca e derivat din go.sum -> prins (fisierul numit nu e in arborele comis), nu nejudecat', () => deAltFel('go.sum'));
+await test('CONTROL B-21: la fel cu packages.lock.json si cu gradle/verification-metadata.xml', async () => { await deAltFel('packages.lock.json'); await deAltFel('gradle/verification-metadata.xml'); });
+await test('CONTROL B-21: un SBOM npm editat care numeste un fisier AL arborelui pe care verificatorul nu il stie (package.json) -> judecat ca npm si prins', async () => {
+  const bom = JSON.parse(JSON.stringify(r1.bom));
+  bom.components = bom.components.filter((c) => !/dep-c/.test(c.name));
+  bom.metadata.properties = [...(bom.metadata.properties || []), { name: 'aere:derived-from', value: 'package.json' }];
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'aere-pos-sbom-e-')); const f = path.join(d, 'proba-sbom.sbom.cdx.json'); fs.writeFileSync(f, JSON.stringify(bom, null, 2));
+  const a = await attest({ artifacts: [TGZ], sbom: f, name: 'proba-sbom', version: '0.1.0', sourcePath: 'pkg', build: 'npm-pack', cwd: G });
+  const r = await verify(a, [TGZ, f], { rebuildFrom: C }); fs.rmSync(d, { recursive: true, force: true });
+  cere(!r.valid && check(r, /attested SBOM says what the committed lockfile says/) && check(r, /attested SBOM says/).pass === false, JSON.stringify(r.checks.filter((c) => c.pass !== true)));
+});
 await test('SBOM-ul atestat nedat lui verify: comparatia nu se face, si se spune', async () => {
   const r = await verify(att, [TGZ], { rebuildFrom: C });
   cere(check(r, /^rebuild: SBOM$/) && check(r, /^rebuild: SBOM$/).pass === null, 'trebuia raportat nefacut');

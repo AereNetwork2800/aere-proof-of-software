@@ -97,6 +97,20 @@ await test('CONTROL: un modul scos din SBOM de mana, re-atestat -> prins la reco
 await test('CONTROL: o versiune schimbata in SBOM (si purl-ul ei) -> prins', () => editat('versiune', (b) => { const c = b.components.find((x) => /x\/sys/.test(x.name)); c.version = 'v0.48.0'; c.purl = c.purl.replace('v0.47.0', 'v0.48.0'); c['bom-ref'] = c.purl; }));
 await test('CONTROL: un hash h1 schimbat in SBOM -> prins', () => editat('h1', (b) => { const c = b.components[0]; c.properties = [{ name: 'aere:go-sum-h1', value: 'h1:' + 'A'.repeat(43) + '=' }]; }));
 await test('CONTROL: SBOM-ul spune alt modul radacina decat go.mod-ul comis -> prins', () => editat('radacina', (b) => { b.metadata.component.name = 'example.com/altul'; b.metadata.component.purl = 'pkg:golang/example.com/altul@v1.0.0'; }));
+// B-21 (2026-09-30): un SBOM Go editat caruia i se scoate `aere:derived-from` era judecat ca npm si iesea NEJUDECAT cu motivul
+// "arborele nu are package-lock.json", adica fara sa spuna ca arborele SE PUTEA judeca. Nu poate iesi fals (un SBOM facut cu alta
+// unealta nu isi numeste fisierul, si nu e fals din asta), dar motivul trebuie sa numeasca go.sum si unealta care il judeca.
+await test('B-21: un SBOM Go editat, fara aere:derived-from -> nejudecat, cu motivul care numeste go.sum si sbom-go (nu "nu se poate re-deriva")', async () => {
+  const bom = JSON.parse(fs.readFileSync(S, 'utf8'));
+  bom.components[0].properties = [{ name: 'aere:go-sum-h1', value: 'h1:' + 'A'.repeat(43) + '=' }];
+  bom.metadata.properties = bom.metadata.properties.filter((p) => p.name !== 'aere:derived-from');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'aere-pos-go-e-')); const f = path.join(d, 'app.sbom.cdx.json'); fs.writeFileSync(f, JSON.stringify(bom, null, 1));
+  const a = await attest({ artifacts: [BIN], sbom: f, name: 'app', version: 'v1.0.0', sourcePath: 'mod', cwd: G });
+  const r = await verify(a, [BIN, f], { rebuildFrom: C }); fs.rmSync(d, { recursive: true, force: true });
+  const sb = check(r, /^rebuild: SBOM$/);
+  cere(sb && sb.pass === null && /names no lockfile/.test(sb.detail) && /it has go\.sum/.test(sb.detail) && /sbom-go/.test(sb.detail), JSON.stringify(sb));
+  cere(r.checks.filter((c) => c.pass === null).some((c) => c === sb), 'randul nejudecat se numara in verdict');
+});
 await test('un arbore fara go.sum comis: SBOM-ul nu se poate re-deriva, si se spune (nu e trecut drept VALID)', () => {
   const r = sbomGoFromTree(G, g(['rev-parse', 'HEAD'], G), 'fara', 'v1');
   cere(!r.bom && /no go.sum/.test(r.lipsa || ''), JSON.stringify(r).slice(0, 120));

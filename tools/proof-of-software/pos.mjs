@@ -8,6 +8,10 @@
 //   node pos.mjs pack-npm --source-path DIR [--commit C] [--out-dir D]   (npm pack of the COMMITTED tree, prints the file)
 //   node pos.mjs sbom-go --source-path DIR --version V [--commit C] [--out sbom.cdx.json]   (1.4.0: SBOM of a Go module from the
 //                        COMMITTED go.mod and go.sum, deterministic; verify --rebuild-from re-derives and compares it)
+//   node pos.mjs sbom-nuget --source-path DIR --version V [--commit C] [--out sbom.cdx.json]   (1.5.0: .NET, from the COMMITTED
+//                        packages.lock.json and the project file next to it; deterministic, re-derived by verify --rebuild-from)
+//   node pos.mjs sbom-gradle --source-path DIR --version V [--commit C] [--out sbom.cdx.json]  (1.5.0: Gradle, from the COMMITTED
+//                        gradle/verification-metadata.xml and gradle.lockfile; deterministic, re-derived by verify --rebuild-from)
 //   node pos.mjs model-bom --model-dir DIR --out mlbom.json [--name N --version V] [--task T] [--dataset NAME=FILE ...]
 //   node pos.mjs pubkey --keys keys.json [--out pub.json]            (the public part, to hand out)
 //   node pos.mjs credential issue --issuer-keys org.json --issuer-name O --subject-pub dev.pub.json --subject-name D [--valid-days 365]
@@ -41,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 import * as pq from '../../sdk-pq-sign/index.mjs';
 import { AereCloud } from '../../sdk/index.mjs';
 
-export const TOOL = 'aere-proof-of-software/1.4.0';
+export const TOOL = 'aere-proof-of-software/1.5.0';
 const AICI = path.dirname(fileURLToPath(import.meta.url));
 
 // peste prag, in flux: o greutate de model de cativa GB nu are voie sa fie citita intreaga in memorie (2026-09-25)
@@ -238,7 +242,8 @@ export function sbomSemantica(bom) {
   // 1.4.0: si proprietatile 'aere:' (un SBOM Go tine acolo hash-ul h1 din go.sum); un SBOM npm nu are asemenea proprietati, deci
   // judecata lui ramane aceeasi
   const aere = (ps) => (ps || []).filter((x) => String(x.name).startsWith('aere:')).map((x) => `${x.name}=${x.value}`).sort();
-  const comp = (c) => ({ purl: c.purl || `${c.name}@${c.version}`, scope: c.scope || null,
+  // 1.5.0: o componenta fara purl (o referinta de proiect .NET, radacina Gradle) se numeste prin bom-ref
+  const comp = (c) => ({ purl: c.purl || c['bom-ref'] || `${c.name}@${c.version}`, scope: c.scope || null,
     hashes: (c.hashes || []).map((h) => `${h.alg}:${String(h.content).toLowerCase()}`).sort(), props: aere(c.properties) });
   const cheie = (x) => JSON.stringify(x);
   const componente = (bom.components || []).map(comp).sort((a, b) => (cheie(a) < cheie(b) ? -1 : 1));
@@ -300,16 +305,279 @@ export function sbomGoFromTree(repoDir, commit, rel, version) {
   const goSum = blob('go.sum'); if (goSum == null) return { lipsa: 'the committed tree has no go.sum, so the SBOM cannot be re-derived from it' };
   try { return { bom: sbomGo({ goSum, goMod, version }) }; } catch (e) { return { lipsa: 'the committed go.sum or go.mod cannot be read: ' + String(e.message || e).slice(0, 100) }; }
 }
-const esteSbomGo = (bom) => !!(bom && bom.metadata && (bom.metadata.properties || []).some((x) => x.name === 'aere:derived-from' && x.value === 'go.sum'));
+const derivatDin = (bom) => ((bom && bom.metadata && (bom.metadata.properties || []).find((x) => x.name === 'aere:derived-from')) || {}).value || null;
+// numarul de serie al unui SBOM derivat: UUID (forma 5) din continut, deci aceleasi fisiere dau aceiasi octeti
+function serieDerivata(o) {
+  const b = crypto.createHash('sha256').update(JSON.stringify(o)).digest();
+  b[6] = (b[6] & 0x0f) | 0x50; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = b.subarray(0, 16).toString('hex');
+  return `urn:uuid:${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+const propr = (o) => Object.entries(o).filter(([, v]) => v != null).map(([name, value]) => ({ name, value: String(value) })).sort((a, b) => (a.name < b.name ? -1 : 1));
+const graf = (muchii) => { const m = new Map(); for (const [de, la] of muchii) { if (!m.has(de)) m.set(de, new Set()); m.get(de).add(la); }
+  return [...m.entries()].map(([ref, s]) => ({ ref, dependsOn: [...s].sort() })).sort((a, b) => (a.ref < b.ref ? -1 : 1)); };
+const blobDin = (repoDir, commit, cale) => { try { return execFileSync('git', ['cat-file', '-p', `${commit}:${cale}`], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 28 }).toString(); } catch { return null; } };
+const numeDin = (repoDir, commit, rel) => { try { return execFileSync('git', ['ls-tree', '--name-only', `${commit}:${rel}`], { cwd: repoDir, stdio: ['ignore', 'pipe', 'ignore'] }).toString().split('\n').filter(Boolean); } catch { return null; } };
+
+// 1.5.0 (2026-09-29): SBOM-ul unui proiect .NET, derivat DETERMINIST din packages.lock.json COMIS (scris de NuGet cu
+// RestorePackagesWithLockFile). Componentele sunt pachetele din toate sectiunile (cadru, si cadru/RID), cu versiunea REZOLVATA;
+// contentHash-ul NuGet e o proprietate (`aere:nuget-content-hash`), nu un `hashes` SHA-512: NuGet il calculeaza peste continutul
+// pachetului FARA semnatura de depozit, deci nu e hash-ul fisierului .nupkg descarcat (masurat pe pachete reale semnate). Referintele
+// de proiect (tip Project) sunt componente cu bom-ref `project:<nume>`, fara purl. Graful vine din lockfile: fiecare dependinta
+// numita se rezolva la versiunea rezolvata a aceluiasi pachet din aceeasi sectiune (sau din cadrul de baza, pentru o sectiune RID).
+const NUGET_TIPURI = new Set(['Direct', 'Transitive', 'CentralTransitive', 'Project']);
+const NUGET_HASH = /^[A-Za-z0-9+/]{86}==$/;
+const purlNuget = (n, v) => `pkg:nuget/${encodeURIComponent(n)}@${encodeURIComponent(v)}`;
+export function sbomNuget({ lock, projectName, version }) {
+  let j; try { j = typeof lock === 'string' ? JSON.parse(lock) : lock; } catch { throw new Error('packages.lock.json is not JSON'); }
+  if (!j || ![1, 2].includes(j.version) || !j.dependencies || typeof j.dependencies !== 'object') throw new Error('packages.lock.json has no version 1 or 2, or no dependencies');
+  if (!projectName) throw new Error('an SBOM for a .NET project needs the project name (one project file next to packages.lock.json)');
+  if (!version) throw new Error('an SBOM for a .NET project needs --version (the project version is not in packages.lock.json)');
+  const root = purlNuget(projectName, version);
+  const sectiuni = Object.keys(j.dependencies).sort();
+  const index = new Map(sectiuni.map((s) => [s, new Map(Object.entries(j.dependencies[s] || {}).map(([n, e]) => [n.toLowerCase(), [n, e]]))]));
+  const pachete = new Map(), proiecte = new Map(), muchii = [];
+  const refDe = ([n, e]) => (e.type === 'Project' ? `project:${n}` : purlNuget(n, e.resolved));
+  for (const s of sectiuni) {
+    const ix = index.get(s), baza = s.includes('/') ? index.get(s.split('/')[0]) : null;
+    const rezolva = (dn) => { const x = ix.get(dn.toLowerCase()) || (baza && baza.get(dn.toLowerCase())); if (!x) throw new Error(`packages.lock.json: ${dn} is a dependency in ${s} and is not resolved in it`); return x; };
+    for (const [lower, [n, e]] of ix) {
+      if (!e || !NUGET_TIPURI.has(e.type)) throw new Error(`packages.lock.json: ${n} in ${s} has an unknown type ${e && e.type}`);
+      if (e.type === 'Project') { proiecte.set(lower, n); }
+      else {
+        if (typeof e.resolved !== 'string' || !e.resolved) throw new Error(`packages.lock.json: ${n} in ${s} has no resolved version`);
+        if (!NUGET_HASH.test(String(e.contentHash))) throw new Error(`packages.lock.json: ${n} ${e.resolved} in ${s} has no SHA-512 content hash`);
+        const k = `${lower}@${e.resolved.toLowerCase()}`;
+        const p = pachete.get(k) || { name: n, version: e.resolved, hash: e.contentHash, sectiuni: new Set(), tipuri: new Set() };
+        if (p.hash !== e.contentHash) throw new Error(`packages.lock.json: ${n} ${e.resolved} has two content hashes`);
+        p.sectiuni.add(s); p.tipuri.add(e.type); pachete.set(k, p);
+      }
+      if (e.type === 'Direct' || e.type === 'Project') muchii.push([root, refDe([n, e])]);
+      for (const dn of Object.keys(e.dependencies || {})) muchii.push([refDe([n, e]), refDe(rezolva(dn))]);
+    }
+  }
+  const components = [
+    ...[...pachete.values()].map((p) => { const purl = purlNuget(p.name, p.version);
+      return { type: 'library', 'bom-ref': purl, name: p.name, version: p.version, purl,
+        properties: propr({ 'aere:nuget-content-hash': 'sha512-' + p.hash, 'aere:nuget-frameworks': [...p.sectiuni].sort().join(','), 'aere:nuget-type': [...p.tipuri].sort().join(',') }) }; }),
+    ...[...proiecte.values()].map((n) => ({ type: 'library', 'bom-ref': `project:${n}`, name: n, properties: propr({ 'aere:nuget-type': 'Project' }) })),
+  ].sort((a, b) => (a['bom-ref'] < b['bom-ref'] ? -1 : a['bom-ref'] > b['bom-ref'] ? 1 : 0));
+  const metadata = {
+    component: { type: 'application', 'bom-ref': root, name: projectName, version, purl: root },
+    tools: { components: [{ type: 'application', name: 'aere-proof-of-software', version: TOOL.split('/')[1] }] },
+    properties: propr({ 'aere:derived-from': 'packages.lock.json', 'aere:nuget-lock-version': j.version, 'aere:nuget-frameworks': sectiuni.join(',') }),
+  };
+  const dependencies = graf(muchii);
+  return { bomFormat: 'CycloneDX', specVersion: '1.6', serialNumber: serieDerivata({ metadata, components, dependencies }), version: 1, metadata, components, dependencies };
+}
+/** SBOM-ul .NET al arborelui COMIS <commit>:<cale>: packages.lock.json si numele UNUI fisier de proiect din acelasi dosar. */
+export function sbomNugetFromTree(repoDir, commit, rel, version) {
+  const lock = blobDin(repoDir, commit, `${rel}/packages.lock.json`);
+  if (lock == null) return { lipsa: 'the committed tree has no packages.lock.json, so the SBOM cannot be re-derived from it' };
+  const proj = (numeDin(repoDir, commit, rel) || []).filter((n) => /\.(cs|fs|vb)proj$/i.test(n));
+  if (proj.length !== 1) return { lipsa: `the committed directory has ${proj.length} project files; exactly one names the SBOM root` };
+  try { return { bom: sbomNuget({ lock, projectName: proj[0].replace(/\.(cs|fs|vb)proj$/i, ''), version }) }; } catch (e) { return { lipsa: 'the committed packages.lock.json cannot be read: ' + String(e.message || e).slice(0, 120) }; }
+}
+
+// 1.5.0 (2026-09-29): SBOM-ul unui proiect Gradle (un singur proiect), derivat DETERMINIST din gradle/verification-metadata.xml
+// COMIS (verificarea dependintelor lui Gradle: fiecare artefact rezolvat cu hash-urile lui) si, daca e comis, din gradle.lockfile
+// (coordonatele fiecarei configuratii). Hash-urile artefactului principal (<nume>-<versiune>.jar/.aar) sunt chiar hash-urile fisierului,
+// deci intra in `hashes`; toate artefactele (si pom-urile, modulele) stau ca `aere:gradle-artifact`. Ce NU spune: graful de dependinte
+// (niciunul din cele doua fisiere nu il tine, deci `dependencies` e gol si metadata o spune); verification-metadata cuprinde tot ce
+// rezolva constructia (si pom-uri parinte, si pluginuri), iar configuratiile din gradle.lockfile spun ce ajunge in care classpath.
+const XML_ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+const xmlDec = (s) => String(s).replace(/&(amp|lt|gt|quot|apos);/g, (_, e) => XML_ENT[e]);
+const CDX_ALG = { sha1: 'SHA-1', sha256: 'SHA-256', sha512: 'SHA-512', md5: 'MD5' };
+const purlMaven = (g, n, v) => `pkg:maven/${encodeURIComponent(g)}/${encodeURIComponent(n)}@${encodeURIComponent(v)}`;
+// B-22 (2026-09-30): fisierul e al arborelui ATESTAT, deci al celui care atesta, si il citeste verificatorul. Prima forma a lui 1.5.0 il
+// citea cu expresii regulate care costau PATRATIC pe forme facute anume (masurat: un tag de 80 KB fara `=` -> 6,9 s, un settings.gradle
+// cu 80.000 de randuri goale -> 5 s; la 1 MB, zeci de minute). Cititorul de mai jos trece o SINGURA data prin text (indexOf, fara
+// intoarceri): taguri, atribute cu ghilimele duble, text, comentarii si <?...?> sarite; orice altceva (DOCTYPE, CDATA, `<` intr-un tag,
+// un tag sau un comentariu neinchis, un atribut fara ghilimele, taguri incrucisate) e REFUZAT cu motivul, nu ghicit.
+const NUME_XML = /^[A-Za-z_][\w.:-]*$/;
+function atributeXml(s, unde) {
+  const a = {}; let i = 0; const n = s.length;
+  const alb = (c) => c === ' ' || c === '\t' || c === '\n' || c === '\r';
+  while (i < n) {
+    while (i < n && alb(s[i])) i++;
+    if (i >= n) break;
+    let j = i; while (j < n && !alb(s[j]) && s[j] !== '=') j++;
+    const nume = s.slice(i, j); if (!NUME_XML.test(nume)) throw new Error(`${unde}: an attribute name that is not a name`);
+    while (j < n && alb(s[j])) j++;
+    if (s[j] !== '=') throw new Error(`${unde}: attribute ${nume} has no value`);
+    j++; while (j < n && alb(s[j])) j++;
+    if (s[j] !== '"') throw new Error(`${unde}: attribute ${nume} is not in double quotes`);
+    const f = s.indexOf('"', j + 1); if (f === -1) throw new Error(`${unde}: attribute ${nume} is not closed`);
+    a[nume] = xmlDec(s.slice(j + 1, f)); i = f + 1;
+  }
+  return a;
+}
+function xmlTokeni(x, unde) {
+  const out = []; let i = 0; const n = x.length;
+  while (i < n) {
+    const lt = x.indexOf('<', i);
+    if (lt === -1) { out.push({ text: x.slice(i) }); break; }
+    if (lt > i) out.push({ text: x.slice(i, lt) });
+    if (x.startsWith('<!--', lt)) { const e = x.indexOf('-->', lt + 4); if (e === -1) throw new Error(`${unde}: a comment is not closed`); i = e + 3; continue; }
+    if (x.startsWith('<?', lt)) { const e = x.indexOf('?>', lt + 2); if (e === -1) throw new Error(`${unde}: a declaration is not closed`); i = e + 2; continue; }
+    if (x.startsWith('<!', lt)) throw new Error(`${unde}: a DOCTYPE or CDATA section, which Gradle does not write`);
+    // capatul tagului, cu ghilimelele sarite ca un bloc (un `>` intr-o valoare nu inchide tagul); fiecare caracter vazut o data
+    let j = lt + 1;
+    for (;;) {
+      if (j >= n) throw new Error(`${unde}: a tag is not closed`);
+      const c = x[j];
+      if (c === '>') break;
+      if (c === '<') throw new Error(`${unde}: "<" inside a tag`);
+      if (c === '"') { const f = x.indexOf('"', j + 1); if (f === -1) throw new Error(`${unde}: a quoted value is not closed`); j = f + 1; continue; }
+      j++;
+    }
+    let corp = x.slice(lt + 1, j);
+    if (corp[0] === '/') {
+      const nume = corp.slice(1).trim(); if (!NUME_XML.test(nume)) throw new Error(`${unde}: a closing tag that is not a name`);
+      out.push({ close: nume });
+    } else {
+      const self = corp.endsWith('/'); if (self) corp = corp.slice(0, -1);
+      let k = 0; while (k < corp.length && !' \t\n\r'.includes(corp[k])) k++;
+      const nume = corp.slice(0, k); if (!NUME_XML.test(nume)) throw new Error(`${unde}: a tag whose name is not a name`);
+      out.push({ open: nume, attrs: atributeXml(corp.slice(k), unde), self });
+    }
+    i = j + 1;
+  }
+  return out;
+}
+/** Citirea lui gradle/verification-metadata.xml: configuratia (verify-metadata, verify-signatures, regulile de incredere) si componentele. */
+export function citesteVerificationMetadata(text) {
+  const U = 'gradle/verification-metadata.xml';
+  const tok = xmlTokeni(String(text || ''), U);
+  const stiva = []; let radacina = false; let verMeta = null, verSemn = null, reguliIncredere = 0;
+  const coord = new Map(); let comp = null, art = null;
+  for (const t of tok) {
+    const sus = stiva[stiva.length - 1];
+    if (t.text != null) {
+      const v = t.text.trim(); if (!v) continue;
+      if (sus === 'verify-metadata' && stiva[stiva.length - 2] === 'configuration') verMeta = v;
+      else if (sus === 'verify-signatures' && stiva[stiva.length - 2] === 'configuration') verSemn = v;
+      continue;
+    }
+    if (t.open) {
+      if (!stiva.length) {
+        if (radacina) throw new Error(`${U}: a second root element <${t.open}>`);
+        if (t.open !== 'verification-metadata') throw new Error(`${U} has no <verification-metadata> element`);
+        radacina = true;
+      }
+      if (t.open === 'trust' && stiva.includes('configuration')) reguliIncredere++;
+      if (t.open === 'component') {
+        if (sus !== 'components') throw new Error(`${U}: a <component> outside <components>`);
+        const a = t.attrs; if (!a.group || !a.name || !a.version) throw new Error(`${U}: a component without group, name or version`);
+        const k = `${a.group}:${a.name}:${a.version}`; if (coord.has(k)) throw new Error(`${U}: ${k} twice`);
+        comp = { group: a.group, name: a.name, version: a.version, arte: [], configuratii: null }; coord.set(k, comp);
+      } else if (t.open === 'artifact') {
+        if (sus !== 'component') throw new Error(`${U}: an <artifact> outside a <component>`);
+        if (!t.attrs.name) throw new Error(`${U}: an artifact of ${comp.group}:${comp.name} has no name`);
+        art = { nume: t.attrs.name, valori: [], principale: {} }; comp.arte.push(art);
+      } else if (['sha1', 'sha256', 'sha512', 'md5', 'pgp'].includes(t.open) && sus === 'artifact') {
+        const v = String(t.attrs.value || '').toLowerCase();
+        if (v) { art.valori.push(`${t.open}:${v}`); if (t.open !== 'pgp') art.principale[t.open] = v; }
+      } else if (t.open === 'also-trust' && ['sha1', 'sha256', 'sha512', 'md5'].includes(sus) && stiva[stiva.length - 2] === 'artifact') {
+        const v = String(t.attrs.value || '').toLowerCase(); if (v) art.valori.push(`also-trust:${v}`);
+      }
+      if (!t.self) stiva.push(t.open);
+      continue;
+    }
+    const scos = stiva.pop();
+    if (scos !== t.close) throw new Error(`${U}: </${t.close}> closes <${scos || 'nothing'}>`);
+    if (scos === 'artifact') art = null; else if (scos === 'component') comp = null;
+  }
+  if (!radacina) throw new Error(`${U} has no <verification-metadata> element`);
+  if (stiva.length) throw new Error(`${U}: <${stiva[stiva.length - 1]}> is not closed`);
+  for (const c of coord.values()) for (const a of c.arte) a.linie = `${a.nume} ${a.valori.sort().join(' ')}`;
+  return { verMeta, verSemn, reguliIncredere, coord };
+}
+export function sbomGradle({ verificationMetadata, lockfile = null, projectName, version }) {
+  if (!projectName) throw new Error('an SBOM for a Gradle project needs the project name (rootProject.name in settings.gradle)');
+  if (!version) throw new Error('an SBOM for a Gradle project needs --version');
+  const { verMeta, verSemn, reguliIncredere, coord } = citesteVerificationMetadata(verificationMetadata);
+  let blocate = 0;
+  if (lockfile != null) {
+    String(lockfile).replace(/\r/g, '').split('\n').forEach((l, i) => {
+      const t = l.trim(); if (!t || t.startsWith('#')) return;
+      const m = /^([^:=\s]+):([^:=\s]+):([^:=\s]+)=([\w,.-]*)$/.exec(t);
+      if (!m) { if (/^empty=[\w,.-]*$/.test(t)) return; throw new Error(`gradle.lockfile line ${i + 1} is not "<group>:<name>:<version>=<configurations>"`); }
+      const k = `${m[1]}:${m[2]}:${m[3]}`;
+      const c = coord.get(k) || { group: m[1], name: m[2], version: m[3], arte: [], configuratii: null };
+      c.configuratii = m[4].split(',').filter(Boolean).sort(); coord.set(k, c); blocate++;
+    });
+  }
+  const components = [...coord.values()].map((c) => {
+    const purl = purlMaven(c.group, c.name, c.version);
+    const princ = c.arte.find((ar) => new RegExp(`^${c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-${c.version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.(jar|aar|klib|war)$`).test(ar.nume));
+    const hashes = princ ? Object.entries(princ.principale).map(([alg, content]) => ({ alg: CDX_ALG[alg], content })).sort((p, q) => (p.alg < q.alg ? -1 : 1)) : [];
+    const properties = [
+      ...c.arte.map((ar) => ({ name: 'aere:gradle-artifact', value: ar.linie })),
+      ...(lockfile != null ? [{ name: 'aere:gradle-configurations', value: (c.configuratii || []).join(',') }] : []),
+      ...(!c.arte.length ? [{ name: 'aere:gradle-no-checksum', value: 'true' }] : []),
+    ].sort((p, q) => (p.name + p.value < q.name + q.value ? -1 : 1));
+    return { type: 'library', 'bom-ref': purl, group: c.group, name: c.name, version: c.version, purl, ...(hashes.length ? { hashes } : {}), properties };
+  }).sort((a, b) => (a.purl < b.purl ? -1 : a.purl > b.purl ? 1 : 0));
+  const root = `gradle-project:${projectName}@${version}`;
+  const metadata = {
+    component: { type: 'application', 'bom-ref': root, name: projectName, version },
+    tools: { components: [{ type: 'application', name: 'aere-proof-of-software', version: TOOL.split('/')[1] }] },
+    properties: propr({ 'aere:derived-from': 'gradle/verification-metadata.xml', 'aere:gradle-lockfile': lockfile != null ? 'gradle.lockfile' : 'absent',
+      'aere:gradle-verify-metadata': verMeta, 'aere:gradle-verify-signatures': verSemn, 'aere:gradle-trust-rules': reguliIncredere,
+      'aere:gradle-locked-without-checksum': lockfile != null ? components.filter((c) => c.properties.some((p) => p.name === 'aere:gradle-no-checksum')).length : null,
+      'aere:dependency-graph': 'absent: neither gradle/verification-metadata.xml nor gradle.lockfile records it' }),
+  };
+  return { bomFormat: 'CycloneDX', specVersion: '1.6', serialNumber: serieDerivata({ metadata, components, blocate }), version: 1, metadata, components, dependencies: [] };
+}
+export const RADACINA_GRADLE = /^[ \t]*rootProject\.name[ \t]*=[ \t]*['"]([^'"\r\n]+)['"][ \t]*\r?$/m;
+/** SBOM-ul Gradle al arborelui COMIS <commit>:<cale>: gradle/verification-metadata.xml, gradle.lockfile (daca e), rootProject.name. */
+export function sbomGradleFromTree(repoDir, commit, rel, version) {
+  const vm = blobDin(repoDir, commit, `${rel}/gradle/verification-metadata.xml`);
+  if (vm == null) return { lipsa: 'the committed tree has no gradle/verification-metadata.xml, so the SBOM cannot be re-derived from it' };
+  const setari = blobDin(repoDir, commit, `${rel}/settings.gradle`) ?? blobDin(repoDir, commit, `${rel}/settings.gradle.kts`);
+  // B-22: `^\s*` cu /m trece peste randuri goale si se reia de la fiecare rand (patratic: 80.000 de randuri goale -> 5 s); spatiile
+  // se cauta numai in rand
+  const nm = setari && RADACINA_GRADLE.exec(setari);
+  if (!nm) return { lipsa: 'the committed settings.gradle(.kts) sets no rootProject.name, which names the SBOM root' };
+  try { return { bom: sbomGradle({ verificationMetadata: vm, lockfile: blobDin(repoDir, commit, `${rel}/gradle.lockfile`), projectName: nm[1], version }) }; }
+  catch (e) { return { lipsa: 'the committed Gradle verification metadata cannot be read: ' + String(e.message || e).slice(0, 120) }; }
+}
 
 function sbomRebuildCheck(att, repoDir, sbomPath, ok, checks) {
   const s = att.statement.source;
   if (!att.statement.sbom) return;
   if (!sbomPath) { checks.push({ name: 'rebuild: SBOM', pass: null, detail: 'the attested SBOM was not handed to verify, so it was not compared with the committed lockfile' }); return; }
   let atestat; try { atestat = JSON.parse(fs.readFileSync(sbomPath, 'utf8')); } catch { return ok('rebuild: the attested SBOM parses', false, 'not JSON'); }
-  // 1.4.0: un SBOM scris de `sbom-go` se re-deriva din go.sum/go.mod comise; oricare altul, din package-lock.json (npm sbom)
-  const go = esteSbomGo(atestat);
-  const r = go ? sbomGoFromTree(repoDir, s.commit, s.path, att.statement.subject && att.statement.subject.version) : sbomNpmFromTree(repoDir, `${s.commit}:${s.path}`);
+  // 1.4.0: un SBOM scris de `sbom-go` se re-deriva din go.sum/go.mod comise; 1.5.0: unul scris de `sbom-nuget` din packages.lock.json,
+  // unul scris de `sbom-gradle` din gradle/verification-metadata.xml (+ gradle.lockfile); oricare altul, din package-lock.json (npm sbom)
+  // 1.5.0 (B-21, 2026-09-30): pana la 1.4.0 felul il alegea SBOM-ul atestat, deci un SBOM npm editat de mana care spunea
+  // `aere:derived-from: go.sum` scapa de judecata (NEJUDECAT, verdict VALID, cu motivul "arborele nu are go.mod"), la fel un SBOM Go
+  // editat caruia i se scotea proprietatea (judecat ca npm, "arborele nu are package-lock.json"). Acum proprietatea e o afirmatie
+  // despre ARBORE: un fisier numit care nu e in arborele comis e o afirmatie FALSA; iar un SBOM care nu isi numeste fisierul, intr-un
+  // arbore fara package-lock.json, ramane nejudecat, dar motivul numeste fisierele din care arborele se POATE judeca.
+  const din = derivatDin(atestat), ver = att.statement.subject && att.statement.subject.version;
+  const inArbore = (f) => { try { execFileSync('git', ['cat-file', '-e', `${s.commit}:${s.path}/${f}`], { cwd: repoDir, stdio: 'ignore' }); return true; } catch { return false; } };
+  const UNEALTA = { 'go.sum': 'sbom-go', 'packages.lock.json': 'sbom-nuget', 'gradle/verification-metadata.xml': 'sbom-gradle', 'package-lock.json': 'npm sbom' };
+  const prezente = Object.keys(UNEALTA).filter(inArbore);
+  if (din && !inArbore(din)) {
+    return ok('rebuild: the file the attested SBOM says it was derived from is in the committed tree', false,
+      `the SBOM says it was derived from ${din}, which ${s.commit.slice(0, 12)}:${s.path} does not have${prezente.length ? `; the tree has ${prezente.join(', ')}` : ''}`);
+  }
+  // un SBOM fara fisier numit (npm sbom, alte unelte) sau cu unul pe care verificatorul nu il stie se judeca fata de package-lock.json,
+  // ca pana acum; fara package-lock.json, dar cu alt fisier cunoscut in arbore, ramane nejudecat si motivul spune din ce se putea judeca
+  // (un nume necunoscut nu poate scoate un arbore npm de sub judecata: altfel oricare fisier al arborelui, numit, ar fi o scapare)
+  const FEL = { 'go.sum': 'go', 'packages.lock.json': 'nuget', 'gradle/verification-metadata.xml': 'gradle' };
+  const fel = typeof din === 'string' && Object.hasOwn(FEL, din) ? FEL[din] : 'npm';
+  if (fel === 'npm' && !prezente.includes('package-lock.json') && prezente.length) {
+    const cum = din ? `says it was derived from ${din}, which this verifier does not re-derive,` : 'names no lockfile (npm sbom and other tools do not)';
+    checks.push({ name: 'rebuild: SBOM', pass: null, detail: `NOT JUDGED although the tree can be: the attested SBOM ${cum} and the committed tree has no package-lock.json; it has ${prezente.join(', ')}, and an SBOM made from it with pos.mjs ${prezente.map((f) => UNEALTA[f]).join(' / ')} is judged here` });
+    return;
+  }
+  const r = fel === 'go' ? sbomGoFromTree(repoDir, s.commit, s.path, ver)
+    : fel === 'nuget' ? sbomNugetFromTree(repoDir, s.commit, s.path, ver)
+      : fel === 'gradle' ? sbomGradleFromTree(repoDir, s.commit, s.path, ver)
+        : sbomNpmFromTree(repoDir, `${s.commit}:${s.path}`);
   if (r.lipsa) { checks.push({ name: 'rebuild: SBOM', pass: null, detail: r.lipsa }); return; }
   const a = sbomSemantica(atestat), b = sbomSemantica(r.bom);
   const aceleasi = JSON.stringify(a) === JSON.stringify(b);
@@ -319,7 +587,8 @@ function sbomRebuildCheck(att, repoDir, sbomPath, ok, checks) {
     const doarA = [...pa].filter((x) => !pb.has(x)).length, doarB = [...pb].filter((x) => !pa.has(x)).length;
     detaliu = `${doarA} component(s) only in the attested SBOM, ${doarB} only in the lockfile; graph ${JSON.stringify(a.dependente) === JSON.stringify(b.dependente) ? 'same' : 'differs'}; root ${a.radacina === b.radacina ? 'same' : 'differs'}`;
   }
-  ok(`rebuild: the attested SBOM says what the committed ${go ? 'go.sum pins' : 'lockfile says'} (${b.componente.length} components)`, aceleasi, detaliu);
+  const spune = { go: 'go.sum pins', nuget: 'packages.lock.json resolves', gradle: 'Gradle verification metadata pins' }[fel] || 'lockfile says';
+  ok(`rebuild: the attested SBOM says what the committed ${spune} (${b.componente.length} components)`, aceleasi, detaliu);
 }
 
 // Rebuild check: from a clone the VERIFIER chose, take the attested commit, require that <commit>:<path> is the attested
@@ -539,6 +808,21 @@ async function main() {
     console.log(`SBOM written to ${out}: ${r.bom.components.length} module(s) pinned in go.sum, ${r.bom.metadata.properties[1].value} pinned by go.mod only (not listed)`);
     return;
   }
+  if (cmd === 'sbom-nuget' || cmd === 'sbom-gradle') {
+    // 1.5.0: din arborele COMIS, ca sbom-go: exact ce re-deriva verify --rebuild-from
+    const src = arg(args, '--source-path'); const out = arg(args, '--out', 'sbom.cdx.json'); const version = arg(args, '--version');
+    const commit = arg(args, '--commit', 'HEAD');
+    if (!src) throw new Error(`${cmd} needs --source-path <directory of ${cmd === 'sbom-nuget' ? 'packages.lock.json' : 'settings.gradle'}>`);
+    const top = git(process.cwd(), ['rev-parse', '--show-toplevel']); if (!top) throw new Error(`${cmd} needs a git checkout`);
+    const rel = path.relative(path.resolve(top), path.resolve(src)).split(path.sep).join('/');
+    if (!rel || rel.startsWith('..')) throw new Error(`--source-path ${src}: must be a directory below the repository root`);
+    const r = (cmd === 'sbom-nuget' ? sbomNugetFromTree : sbomGradleFromTree)(top, git(top, ['rev-parse', commit]), rel, version);
+    if (r.lipsa) throw new Error(r.lipsa);
+    fs.writeFileSync(out, JSON.stringify(r.bom, null, 1) + '\n');
+    const cu = r.bom.components.filter((c) => c.purl).length;
+    console.log(`SBOM written to ${out}: ${cu} package(s)${cmd === 'sbom-nuget' ? `, ${r.bom.components.length - cu} project reference(s), ${r.bom.dependencies.length} dependency record(s)` : ', no dependency graph (the Gradle lock files do not record it)'}`);
+    return;
+  }
   if (cmd === 'model-bom') {
     const dir = arg(args, '--model-dir'); const out = arg(args, '--out', 'mlbom.json');
     const name = arg(args, '--name'); const version = arg(args, '--version'); const task = arg(args, '--task');
@@ -550,7 +834,7 @@ async function main() {
     console.log('attest it with:  node pos.mjs attest --base ' + dir + ' --sbom ' + out + ' --out attestation.json <the ' + r.files.length + ' files>');
     return;
   }
-  console.log('usage: pos.mjs keygen|pack-npm|sbom-go|attest|verify|model-bom ... (see README.md)');
+  console.log('usage: pos.mjs keygen|pack-npm|sbom-go|sbom-nuget|sbom-gradle|attest|verify|model-bom ... (see README.md)');
   process.exitCode = 2;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((e) => { console.error('error:', e.message || e); process.exitCode = 1; });
