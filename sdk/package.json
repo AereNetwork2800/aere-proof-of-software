@@ -1,6 +1,6 @@
 {
   "name": "@aere/cloud",
-  "version": "1.6.0",
+  "version": "1.8.0",
   "description": "Official client for the Aere Cloud API: keyed RPC, post-quantum verification, chain data, notarization, webhooks and gas sponsorship on Aere Network (chain 2800).",
   "type": "module",
   "main": "index.mjs",
