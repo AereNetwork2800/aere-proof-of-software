@@ -252,5 +252,50 @@ node test/sbom-nuget-gradle.test.mjs              # 27/27 on real lock files wri
 node test/sbom-nuget-gradle-control-negativ.mjs   # on a copy, 20 guards removed -> their own tests turn red
 ```
 
-Maven (`pom.xml` without a lock file) is not done: Maven has no lock file of its own, and an SBOM derived from `pom.xml` ranges would
-say what was asked for, not what was resolved.
+## A Maven project's SBOM, from the committed lockfile.json (1.6.0)
+
+```
+mvn io.github.chains-project:maven-lockfile:generate                # the project's own step, once per module; commit lockfile.json
+node pos.mjs sbom-maven --source-path . --out sbom.cdx.json         # from the COMMITTED lockfile.json and pom.xml; . is the repository root
+node pos.mjs attest --source-path . --sbom sbom.cdx.json --name myapp --version 1.4.2 --out attestation.json target/myapp-1.4.2.jar
+node pos.mjs verify attestation.json --rebuild-from <a clone you chose> target/myapp-1.4.2.jar sbom.cdx.json
+```
+
+Maven has no lock file of its own: `pom.xml` declares ranges and inheritance, and what gets resolved depends on the toolchain and on the
+registry at build time, so an SBOM derived from `pom.xml` would say what was asked for, not what was resolved. The
+[maven-lockfile plugin](https://github.com/chains-project/maven-lockfile) (`io.github.chains-project:maven-lockfile`) writes the RESOLVED
+graph to `lockfile.json`, one per module: every artifact with its resolved version, classifier and type, its scope, the checksum of the
+file (read from the repository in `remote` mode, computed on the file in `local` mode), Maven's mediation verdict (`selectedVersion`,
+`included`), the plugins with their own dependencies, parent POMs and BOMs, and the checksum of the `pom.xml` it was generated from.
+`sbom-maven` reads only `<commit>:<path>/lockfile.json` and `pom.xml`, with no Maven and no network, and the same files always give the
+same bytes (no timestamp; the serial number is derived from the content). Its components are the artifacts the lockfile resolved (the
+nodes marked `included`, plus the artifacts the plugin recorded without a mediation verdict in hermetic mode, marked
+`aere:maven-recorded=dynamic`), once per `pkg:maven` purl (`?classifier=`, `?type=` when not jar), each with its checksum as a CycloneDX
+hash, its scopes (`aere:maven-scope`) and its roles (`aere:maven-role`: dependency, plugin, plugin-dependency, parent-pom, bom). Measured on
+the plugin's own repository: the lockfile checksums of `gson-2.14.0.jar`, `guava-33.5.0-jre.jar` and `gson-parent-2.14.0.pom` are exactly
+the `.sha256` files Maven Central publishes for them. The dependency graph is the lockfile's tree, and a child Maven omitted for conflict
+or for duplicate points to the version that was SELECTED, which is what reaches the classpath; the omitted nodes are counted
+(`aere:maven-omitted-for-conflict`, `-for-duplicate`), not listed. The committed `pom.xml` is hashed and compared with the `pom.checksum`
+the lockfile recorded (measured equal on the plugin's own repository), so `aere:maven-pom-matches-lockfile` says whether the lockfile was
+generated from this very `pom.xml`: a lockfile older than the pom is a measured fact here, not a caveat. `verify --rebuild-from`
+re-derives the SBOM from the committed tree and compares what the two say; an SBOM edited by hand (a component dropped, a version, a
+hash, the root, an edge, a scope, a plugin, the pom verdict) passes on its digest and fails here.
+
+What it does NOT say: the plugin must have run, and the lockfile is what it recorded then; a project without a committed `lockfile.json`
+has no deterministic SBOM here and is reported by name. The plugin writes one lockfile per module, so this SBOM is per module: an
+aggregator `pom.xml` with `<modules>` and no lockfile is refused with the module names, and a module's SBOM names its siblings
+(`aere:maven-modules`) and which of them have a committed lockfile. The build follows the lockfile only when the project runs the plugin's
+`validate` or `freeze`; otherwise what Maven resolves today can differ from it. The `pom.xml` comparison covers the module's own pom, not
+its parents, and Maven profiles (modules or dependencies a profile activates) are not read. An artifact with an empty checksum (a
+SNAPSHOT module of the same reactor) is listed without a hash and counted (`aere:maven-without-checksum`). A lockfile written with
+`reduced=true` carries no mediated nodes, so those counts are zero by construction. `--source-path .` names the repository root (the usual
+Maven layout) and works for every `sbom-*` command and for `attest` from 1.6.0 (until then the root was refused).
+
+```
+node test/sbom-maven.test.mjs              # 26/26 on real lockfiles written by the plugin (test/fixturi-maven: the plugin's own repository
+                                           # at 083b879a, 617 components; a reactor module; a classifier project): deterministic, every hash
+                                           # equal to the lockfile's (617/617), the pom checksum equal to the SHA-256 of the committed pom.xml,
+                                           # the graph checked node by node against an independent walk, eight hand edits caught, broken inputs
+                                           # refused with the reason; the SBOM of a lockfile at the repository root attested with source.path "."
+node test/sbom-maven-control-negativ.mjs   # on a copy, 16 guards removed -> their own tests turn red
+```
