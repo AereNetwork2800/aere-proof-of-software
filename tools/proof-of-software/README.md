@@ -306,10 +306,13 @@ node test/sbom-maven-control-negativ.mjs   # on a copy, 16 guards removed -> the
 dependencies come from its lockfile. From a fresh clone of the published repository, install those first, then run the tests:
 
 ```
-cd sdk-pq-sign && npm ci && cd ../tools/proof-of-software
+cd sdk-pq-sign && npm ci --ignore-scripts && cd ../tools/proof-of-software   # the pinned @noble dependencies, integrity-checked
 node test/pos.test.mjs            # and the others listed above
 ```
 
 Measured on 2026-10-18 from a fresh clone on Windows: without that step every test stops at `Cannot find package '@noble/post-quantum'`;
 with it, 16/16, 11/11, 14/14, 27/27, 26/26, 8/8, 12/12, 7/7. The repository carries `.gitattributes` (`* text=auto eol=lf`) so that a
 checkout keeps the committed bytes of the SBOM fixtures on every platform (a CRLF checkout changes the SHA-256 of a committed `pom.xml`).
+Measured again on 2026-10-21 from a fresh clone, the same figures. Since that day the repository also carries a `.gitignore` for
+`node_modules/` and the private keys the examples above write (`keys.json`, `org.json`, `dev.json`): before it, running the examples in a
+clone left the signing key as an untracked file that a `git add -A` would have committed.
