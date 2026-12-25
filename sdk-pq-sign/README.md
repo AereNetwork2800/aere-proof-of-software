@@ -7,8 +7,12 @@ can be re-verified independently by the Aere Network chain precompile, so a thir
 library, or you, to check it.
 
 ```
-npm install @aere/pq-sign
+npm install @noble/curves @noble/hashes @noble/post-quantum
 ```
+
+The package is not on the public npm registry yet: install its three dependencies as above and copy `index.mjs` from
+this folder next to your code. Do not install `@aere/pq-sign` from npm: the `aere` scope on npm does not belong to Aere
+Network.
 
 Pure JavaScript (the audited noble libraries; no native code): Node 18+, and any bundler for the browser.
 
