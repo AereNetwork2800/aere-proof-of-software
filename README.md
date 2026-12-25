@@ -1,5 +1,7 @@
 # Aere Proof of Software
 
+[![tests](https://github.com/AereNetwork2800/aere-proof-of-software/actions/workflows/tests.yml/badge.svg)](https://github.com/AereNetwork2800/aere-proof-of-software/actions/workflows/tests.yml)
+
 An attestation of what was built, from what, by whom and when, that anyone can verify without trusting Aere Network. The tool and its
 documentation are in [`tools/proof-of-software/`](tools/proof-of-software/README.md); start there.
 
