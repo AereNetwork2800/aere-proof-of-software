@@ -49,4 +49,4 @@ the documentation are in English. No third party has reviewed this code.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE). Files: 63 (tools/proof-of-software 48, sdk-pq-sign 6, sdk 3).
+MIT, see [LICENSE](LICENSE). Files: 64 (tools/proof-of-software 48, sdk-pq-sign 6, sdk 3).

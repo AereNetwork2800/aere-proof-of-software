@@ -1,0 +1,40 @@
+# Runs the tests the README tells you to run, on a clean machine, for every push and once a week.
+# No secret, no write permission, no network beyond the package registry; the two actions are pinned by commit.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [pos, model, credential, semnatar, sbom, sbom-go, sbom-nuget-gradle, sbom-maven]
+    name: ${{ matrix.test }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, 2026-07-16
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      - name: pinned dependencies, integrity-checked
+        working-directory: sdk-pq-sign
+        run: npm ci --ignore-scripts
+      - name: signature library
+        if: matrix.test == 'pos'
+        working-directory: sdk-pq-sign
+        run: node test/pq-sign.test.mjs
+      - name: test
+        working-directory: tools/proof-of-software
+        run: node test/${{ matrix.test }}.test.mjs
